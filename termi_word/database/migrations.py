@@ -11,6 +11,7 @@ SETTINGS_COLUMNS = {
     "panel_min_height": "ALTER TABLE settings ADD COLUMN panel_min_height INTEGER DEFAULT 6",
     "panel_max_height": "ALTER TABLE settings ADD COLUMN panel_max_height INTEGER DEFAULT 16",
     "csv_column_mapping": "ALTER TABLE settings ADD COLUMN csv_column_mapping TEXT",
+    "csv_column_visibility": "ALTER TABLE settings ADD COLUMN csv_column_visibility TEXT",
     "timezone_offset_minutes": "ALTER TABLE settings ADD COLUMN timezone_offset_minutes INTEGER",
     "home_key_study": "ALTER TABLE settings ADD COLUMN home_key_study VARCHAR(30) DEFAULT '1'",
     "home_key_review": "ALTER TABLE settings ADD COLUMN home_key_review VARCHAR(30) DEFAULT '2'",

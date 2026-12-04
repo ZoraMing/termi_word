@@ -9,6 +9,7 @@ from textual.widgets import Input, Static
 
 from termi_word.database.models import Word
 from termi_word.database.repositories import AppRepository
+from termi_word.services.field_visibility_service import VISIBLE_FIELDS, load_visible_fields
 from termi_word.ui import TermiScreen, format_us_display, rule, make_tui_progress_bar, wrap_display, safe_register_worker, safe_unregister_worker
 from termi_word.ui.messages import format_spelling_result
 
@@ -30,6 +31,7 @@ class SpellingScreen(TermiScreen):
         self.content_scroll = 0
         self._load_worker = None
         self._submit_worker = None
+        self.visible_fields: set[str] = set(VISIBLE_FIELDS)
 
     def compose(self) -> ComposeResult:
         with Static(classes="frame-container"):
@@ -118,10 +120,12 @@ class SpellingScreen(TermiScreen):
         progress = f"{bar} [{self.index + 1}/{len(self.words)}]"
         
         all_lines = []
-        all_lines.extend(wrap_display(f"  [#6B7280]核心释义：[/]{word.core or '-'}", width=width, continuation_indent="            "))
-        all_lines.extend(wrap_display(f"  [#6B7280]中文释义：[/]{word.zh or '-'}", width=width, continuation_indent="            "))
+        if "core" in self.visible_fields:
+            all_lines.extend(wrap_display(f"  [#6B7280]核心释义：[/]{word.core or '-'}", width=width, continuation_indent="            "))
+        if "zh" in self.visible_fields:
+            all_lines.extend(wrap_display(f"  [#6B7280]中文释义：[/]{word.zh or '-'}", width=width, continuation_indent="            "))
         us_formatted = format_us_display(word.us)
-        if us_formatted:
+        if "us" in self.visible_fields and us_formatted:
             all_lines.extend(wrap_display(f"  [#6B7280]音标释义：[/]{us_formatted}", width=width, continuation_indent="            "))
         if self.show_answer:
             all_lines.extend(wrap_display(f"  [#F59E0B]正确答案：[/]{word.w}", width=width, continuation_indent="            "))
@@ -294,6 +298,12 @@ class SpellingScreen(TermiScreen):
         try:
             words = await asyncio.to_thread(self.app.spelling_service.candidates)
             self.words = words
+            with self.app.session_factory() as session:
+                repo = AppRepository(session)
+                deck = repo.active_deck()
+                setting = repo.get_settings()
+                if deck:
+                    self.visible_fields = load_visible_fields(setting, deck.name)
             self.last_msg = ""
         except Exception as exc:
             self.last_msg = f"加载词库失败: {exc}"

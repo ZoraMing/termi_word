@@ -179,6 +179,7 @@ class Setting(Base):
     panel_min_height = Column(Integer, default=DEFAULT_PANEL_MIN_HEIGHT)
     panel_max_height = Column(Integer, default=DEFAULT_PANEL_MAX_HEIGHT)
     csv_column_mapping = Column(Text, nullable=True)
+    csv_column_visibility = Column(Text, nullable=True)
     timezone_offset_minutes = Column(Integer, nullable=True)
     footer = Column(Text, nullable=True)  # JSON 格式的 footer 配置
     created_at = Column(DateTime, default=utc_now)

@@ -7,6 +7,7 @@ from textual.screen import Screen
 from textual.widgets import Static
 
 from termi_word.database.repositories import AppRepository
+from termi_word.services.field_visibility_service import load_visible_fields
 from termi_word.ui import (
     clamp_scroll_offset,
     panel_body_height,
@@ -84,17 +85,22 @@ class WordDetailScreen(Screen):
             from termi_word.database.repositories import AppRepository
             repo = AppRepository(session)
             word = repo.get_word_by_id(self.word_id)
+            setting = repo.get_settings()
+            deck_name = word.deck.name if word and word.deck else ""
 
         if word is None:
             lines = ["单词不存在"]
         else:
+            visible_fields = load_visible_fields(setting, deck_name)
+            us = (word.us or "") if "us" in visible_fields else ""
+            category = f" [{word.c or '-'}]" if "c" in visible_fields else ""
             lines = [
-                f"{word.w}  {word.us or ''}  [{word.c or '-'}]",
-                f"核心释义：{word.core}" if word.core else "",
-                f"中文释义：{word.zh}" if word.zh else "",
-                f"英文定义：{word.en}" if word.en else "",
-                f"例句：{word.ex}" if word.ex else "",
-                f"翻译：{word.exz}" if word.exz else "",
+                f"{word.w}  {us}{category}",
+                f"核心释义：{word.core}" if "core" in visible_fields and word.core else "",
+                f"中文释义：{word.zh}" if "zh" in visible_fields and word.zh else "",
+                f"英文定义：{word.en}" if "en" in visible_fields and word.en else "",
+                f"例句：{word.ex}" if "ex" in visible_fields and word.ex else "",
+                f"翻译：{word.exz}" if "exz" in visible_fields and word.exz else "",
             ]
             lines = [line for line in lines if line]
 

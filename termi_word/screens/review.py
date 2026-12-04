@@ -8,6 +8,7 @@ from textual.widgets import Static
 from rich.markup import escape
 from termi_word.database.models import Card
 from termi_word.database.repositories import AppRepository
+from termi_word.services.field_visibility_service import VISIBLE_FIELDS, load_visible_fields
 from termi_word.ui import TermiScreen, format_us_display, wrap_display, make_tui_progress_bar, safe_register_worker, safe_unregister_worker
 from termi_word.ui.messages import format_study_action_result
 
@@ -69,7 +70,7 @@ class ReviewScreen(TermiScreen):
                 else:  # mixed
                     has_extra = (today_new_left > 0 or len(extra_cands) > 0)
 
-            return deck, setting, today_new_left, today_rev_left, has_extra
+            return deck.name, setting, today_new_left, today_rev_left, has_extra
 
     def render_card(self) -> None:
         """根据当前状态渲染核心内容和提示，支持自适应高宽与滚动。"""
@@ -136,6 +137,7 @@ class ReviewScreen(TermiScreen):
                 return
 
         word = card.word
+        visible_fields = load_visible_fields(setting, deck) if deck else set(VISIBLE_FIELDS)
         # 计算当前队列中剩余的新词与复习词数
         rem_new = sum(1 for c in self.cards[self.index:] if c.reps == 0)
         rem_rev = sum(1 for c in self.cards[self.index:] if c.reps > 0)
@@ -146,8 +148,8 @@ class ReviewScreen(TermiScreen):
         star_flag = " *" if word.is_starred else ""
         today_stats = f" | 待学: {today_new_left}新 {today_rev_left}复"
         
-        us_formatted = format_us_display(word.us)
-        c_tag = f"\\[{escape(word.c)}]" if word.c else ""
+        us_formatted = format_us_display(word.us) if "us" in visible_fields else ""
+        c_tag = f"\\[{escape(word.c)}]" if "c" in visible_fields and word.c else ""
 
         # 2. 区分正面与背面
         if not self.is_revealed:
@@ -175,15 +177,15 @@ class ReviewScreen(TermiScreen):
             all_lines = []
             all_lines.extend(wrap_display(header_text, width=width, continuation_indent="  "))
             
-            if word.core:
+            if "core" in visible_fields and word.core:
                 all_lines.extend(wrap_display(f"  [#6B7280]Core:[/] {escape(word.core)}", width=width, continuation_indent="        "))
-            if word.zh:
+            if "zh" in visible_fields and word.zh:
                 all_lines.extend(wrap_display(f"  [#6B7280]CN:[/]   {escape(word.zh)}", width=width, continuation_indent="        "))
-            if setting.show_en and word.en:
+            if "en" in visible_fields and word.en:
                 all_lines.extend(wrap_display(f"  [#6B7280]EN:[/]   {escape(word.en)}", width=width, continuation_indent="        "))
-            if setting.show_examples and word.ex:
+            if "ex" in visible_fields and word.ex:
                 all_lines.extend(wrap_display(f"  [#6B7280]Ex:[/]   {escape(word.ex)}", width=width, continuation_indent="        "))
-            if setting.show_examples and word.exz:
+            if "exz" in visible_fields and word.exz:
                 all_lines.extend(wrap_display(f"        {word.exz}", width=width, continuation_indent="        "))
 
             # 纵向滚动：截取可见窗口（除去 header+横线 2 行）

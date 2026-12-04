@@ -90,7 +90,8 @@ class ImportService:
             # 校验 CSV 是否包含我们绑定映射指向的那个 CSV 列名（绑为 "" 未绑定的跳过校验）
             missing = tuple(
                 field for field in CSV_FIELDS 
-                if final_mapping[field] != "" and final_mapping[field] not in headers
+                if (field == "w" and not final_mapping[field])
+                or (final_mapping[field] and final_mapping[field] not in headers)
             )
             if missing:
                 return csv_to_use, [], missing

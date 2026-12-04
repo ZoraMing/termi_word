@@ -6,17 +6,18 @@ import csv
 import json
 from pathlib import Path
 
+from rich.markup import escape
 from textual.app import ComposeResult
-from textual.containers import Horizontal
 from textual.events import Key
 from textual.screen import Screen
-from textual.widgets import Input, Static
+from textual.widgets import Static
 
 IMPORTS_DIR = None
 
 from termi_word.database.repositories import AppRepository
 from termi_word.domain.results import ImportResult
 from termi_word.services.import_service import ImportRow, ImportService
+from termi_word.services.field_visibility_service import VISIBLE_FIELDS, load_visible_fields, save_visible_fields
 from termi_word.ui import (
     field_row,
     is_footer_visible,
@@ -41,6 +42,15 @@ FIELD_LABELS = {
     "ex": "例句映射(ex)",
     "exz": "翻译映射(exz)",
 }
+FIELD_DISPLAY_LABELS = {
+    "zh": "中文释义",
+    "en": "英文释义",
+    "us": "音标",
+    "c": "分类",
+    "core": "核心释义",
+    "ex": "例句",
+    "exz": "例句翻译",
+}
 
 
 class DeckConfigScreen(Screen):
@@ -62,29 +72,32 @@ class DeckConfigScreen(Screen):
         self.last_msg_severity = "info"
         self.csv_files: list[str] = []
         self.csv_headers: list[str] = []
+        self.csv_samples: dict[str, str] = {}
         self.active_deck_name = "无"
         self.mapping: dict[str, str] = {}
         self.is_busy = False
         self._save_worker = None
         self._import_worker = None
         self._is_importing = False
+        self.visible_fields: set[str] = set()
 
         # 页面列表的行定义：(动作类型, 标签, 值)
         self.items: list[tuple[str, str, str]] = []
 
+        # 列名选择状态
+        self._editor_field: str | None = None
+        self._editor_label = ""
+        self._editor_options: list[tuple[str, str]] = []
+        self._editor_index = 0
+
     def compose(self) -> ComposeResult:
         with Static(classes="frame-container"):
             yield Static(id="content-area")
-            with Horizontal(classes="input-row"):
-                yield Static("> ", classes="input-prefix")
-                yield Input(id="deck-config-input", placeholder="输入期望映射的 CSV 列名...")
             yield Static(id="message-area")
             yield Static(id="footer-area")
 
     def on_mount(self) -> None:
         self._footer_visible = True
-        self.query_one("#deck-config-input", Input).display = False
-        self.query_one(".input-row", Horizontal).display = False
         self.scan_csv_files()
         self.load_config()
         self.render_panel()
@@ -99,14 +112,23 @@ class DeckConfigScreen(Screen):
 
         key = event.key
 
-        # 如果当前正在编辑输入框
+        # 如果当前正在选择 CSV 列
         if self.editing:
             if key == "escape":
                 event.stop()
                 self._close_editor()
-                self.last_msg = "已取消编辑。"
+                self.last_msg = "已取消选择。"
                 self.last_msg_severity = "muted"
                 self.render_panel()
+            elif key in ("up", "k"):
+                event.stop()
+                self.action_prev_editor()
+            elif key in ("down", "j"):
+                event.stop()
+                self.action_next_editor()
+            elif key == "enter":
+                event.stop()
+                self._commit_editor()
             return
 
         if self.is_busy:
@@ -175,6 +197,20 @@ class DeckConfigScreen(Screen):
             else:
                 self.active_deck_name = "无可用CSV"
 
+            deck_stem = Path(self.active_deck_name).stem
+            import_service = ImportService(self.app.session_factory, csv_path=IMPORTS_DIR / self.active_deck_name)
+            source_path = import_service.source_path(deck_stem)
+            self.csv_headers = []
+            self.csv_samples = {}
+            if source_path.exists():
+                try:
+                    with source_path.open("r", encoding="utf-8-sig", newline="") as file:
+                        reader = csv.DictReader(file)
+                        self.csv_headers = reader.fieldnames or []
+                        self.csv_samples = next(reader, None) or {}
+                except (OSError, csv.Error):
+                    self.csv_headers = []
+
             # 加载按词书划分的专属映射关系
             self.mapping = {}
             if setting.csv_column_mapping:
@@ -192,9 +228,7 @@ class DeckConfigScreen(Screen):
                 if f not in self.mapping:
                     self.mapping[f] = f
 
-            self.show_us = bool(setting.show_us)
-            self.show_en = bool(setting.show_en)
-            self.show_examples = bool(setting.show_examples)
+            self.visible_fields = load_visible_fields(setting, Path(self.active_deck_name).stem)
 
         self.rebuild_items()
 
@@ -213,9 +247,8 @@ class DeckConfigScreen(Screen):
         for f in CSV_FIELDS:
             self.items.append((f"map_{f}", FIELD_LABELS[f], self.mapping.get(f) or "(未绑定)"))
 
-        self.items.append(("show_us", "显示音标", "是" if self.show_us else "否"))
-        self.items.append(("show_en", "显示英文", "是" if self.show_en else "否"))
-        self.items.append(("show_examples", "显示例句", "是" if self.show_examples else "否"))
+        for field in VISIBLE_FIELDS:
+            self.items.append((f"visible_{field}", f"显示{FIELD_DISPLAY_LABELS[field]}", "是" if field in self.visible_fields else "否"))
         self.selected = min(self.selected, max(0, len(self.items) - 1))
 
     def apply_dynamic_layout(self, footer_text: str = "") -> tuple[int, int]:
@@ -231,7 +264,6 @@ class DeckConfigScreen(Screen):
             panel_max_height=setting.panel_max_height,
             panel_max_width=setting.panel_max_width,
             footer_text=footer_text,
-            has_input=self.editing,
             message_rows=1,
             footer_visible=is_footer_visible(self),
         )
@@ -256,13 +288,17 @@ class DeckConfigScreen(Screen):
 
     def render_panel(self) -> None:
         """根据当前配置渲染面板"""
+        if self.editing:
+            self._render_editor()
+            return
+
         footer_text = "↑↓ 选择   Space 选中修改   Enter 确认/同步   Esc 返回"
         content_height, width = self.apply_dynamic_layout(footer_text)
         content_widget = self.query_one("#content-area", Static)
         msg_widget = self.query_one("#message-area", Static)
         footer_widget = self.query_one("#footer-area", Static)
 
-        title = "词书配置 / 编辑中" if self.editing else "词书配置 / 浏览"
+        title = "词书配置 / 浏览"
         eff_height = max(1, content_height - 2)
 
         start_idx = 0
@@ -273,12 +309,9 @@ class DeckConfigScreen(Screen):
         for index in range(start_idx, min(len(self.items), start_idx + eff_height)):
             key, label, val_str = self.items[index]
             is_sel = index == self.selected
-            is_edit = self.editing and is_sel
             if key.startswith("deck:") and label == self.active_deck_name:
                 label = f"* {label}"
-            body_lines.append(
-                field_row(label, val_str, selected=is_sel, editing=is_edit, width=16)
-            )
+            body_lines.append(field_row(label, val_str, selected=is_sel, width=16))
 
         while len(body_lines) < eff_height:
             body_lines.append("")
@@ -293,6 +326,45 @@ class DeckConfigScreen(Screen):
         msg_widget.update(self.last_msg or f"当前使用：{self.active_deck_name}")
         footer_output = render_footer(footer_text, width) if is_footer_visible(self) else ""
         footer_widget.update(footer_output)
+
+    def _render_editor(self) -> None:
+        """在内容区直接展开候选 CSV 列，避免弹出层遮挡页面。"""
+        footer_text = "↑↓ 选择   Enter 确认   Esc 取消"
+        content_height, width = self.apply_dynamic_layout(footer_text)
+        content_widget = self.query_one("#content-area", Static)
+        msg_widget = self.query_one("#message-area", Static)
+        footer_widget = self.query_one("#footer-area", Static)
+
+        eff_height = max(1, content_height - 2)
+        start_idx = max(0, self._editor_index - eff_height + 1)
+
+        body_lines = []
+        for index in range(start_idx, min(len(self._editor_options), start_idx + eff_height)):
+            _value, option_label = self._editor_options[index]
+            prefix = "> " if index == self._editor_index else "  "
+            body_lines.append(f"{prefix}{option_label}")
+
+        while len(body_lines) < eff_height:
+            body_lines.append("")
+
+        lines = ["词书配置 / 选择列", rule(width=width)] + body_lines
+        content_widget.update(render_content_block(lines, height=content_height, width=width))
+
+        msg_widget.remove_class("success", "error", "muted")
+        if self.last_msg_severity != "info":
+            msg_widget.add_class(self.last_msg_severity)
+
+        msg_widget.update(self.last_msg or f"正在选择【{self._editor_label}】对应的 CSV 列。")
+        footer_output = render_footer(footer_text, width) if is_footer_visible(self) else ""
+        footer_widget.update(footer_output)
+
+    def action_prev_editor(self) -> None:
+        self._editor_index = max(0, self._editor_index - 1)
+        self.render_panel()
+
+    def action_next_editor(self) -> None:
+        self._editor_index = min(len(self._editor_options) - 1, self._editor_index + 1)
+        self.render_panel()
 
     def action_prev_field(self) -> None:
         self.selected = max(0, self.selected - 1)
@@ -334,14 +406,14 @@ class DeckConfigScreen(Screen):
             self._do_sync_deck()
             return
 
-        # 2. 映射关系：打开 Input 输入框编辑列名
+        # 2. 映射关系：从当前 CSV 表头选择列
         if key.startswith("map_"):
             field_name = key[4:]
             self._open_editor(field_name, label)
             return
 
         # 3. 字段可见性控制
-        if key in ("show_us", "show_en", "show_examples"):
+        if key.startswith("visible_"):
             self._do_save_visibility(key, label)
             return
 
@@ -353,52 +425,63 @@ class DeckConfigScreen(Screen):
             return
 
     def _open_editor(self, field_name: str, label: str) -> None:
-        """打开 Input 编辑模式以修改自定义映射列名"""
-        self.editing = True
-        inp_row = self.query_one(".input-row", Horizontal)
-        inp = self.query_one("#deck-config-input", Input)
-
-        current_val = self.mapping.get(field_name) or ""
-        inp.value = current_val
-        self.last_msg = f"正在修改【{label}】映射的 CSV 列名（为空留空表示未绑定）"
-        self.last_msg_severity = "info"
-
-        self.render_panel()
-
-        inp_row.display = True
-        inp.display = True
-        inp.cursor_position = len(inp.value)
-        inp.focus()
-        self.render_panel()
-
-    def _close_editor(self) -> None:
-        """关闭 Input 输入框恢复浏览模式"""
-        self.editing = False
-        try:
-            self.query_one("#deck-config-input", Input).display = False
-            self.query_one(".input-row", Horizontal).display = False
-        except Exception:
-            pass
-        self.focus()
-        self.render_panel()
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        """提交输入的 CSV 列名"""
-        if event.input.id != "deck-config-input":
+        """在内容区展开当前词书 CSV 的候选列。"""
+        if not self.csv_headers:
+            self.last_msg = "当前词书 CSV 不存在或没有表头，无法编辑映射。"
+            self.last_msg_severity = "error"
+            self.render_panel()
             return
 
-        key, label, _ = self.items[self.selected]
-        if not key.startswith("map_"):
+        options: list[tuple[str, str]] = []
+        if field_name != "w":
+            options.append(("", "(未绑定)"))
+        for header in self.csv_headers:
+            sample = " ".join(self.csv_samples.get(header, "").split())
+            option_label = f"{header}（{sample}）" if sample else header
+            options.append((header, escape(option_label)))
+
+        current_val = self.mapping.get(field_name) or ""
+        self._editor_field = field_name
+        self._editor_label = label
+        self._editor_options = options
+        self._editor_index = next(
+            (index for index, (value, _) in enumerate(options) if value == current_val),
+            0,
+        )
+        self.editing = True
+        self.last_msg = f"正在选择【{label}】对应的 CSV 列。"
+        self.last_msg_severity = "info"
+        self.render_panel()
+
+    def _commit_editor(self) -> None:
+        """提交当前高亮的 CSV 列并保存映射。"""
+        if self._editor_field is None or not self._editor_options:
             self._close_editor()
             return
 
-        field_name = key[4:]
-        new_val = event.value.strip()
-
+        field_name = self._editor_field
+        label = self._editor_label
         old_val = self.mapping.get(field_name)
+        new_val = self._editor_options[self._editor_index][0]
+        self.editing = False
+        self._editor_field = None
+        self._editor_options = []
+
+        if old_val == new_val:
+            self.last_msg = f"【{label}】映射保持不变。"
+            self.last_msg_severity = "muted"
+            self.render_panel()
+            return
+
         self.mapping[field_name] = new_val
         self._do_save_mapping(field_name, label, old_val)
-        self._close_editor()
+
+    def _close_editor(self) -> None:
+        """关闭列名选择并恢复浏览模式。"""
+        self.editing = False
+        self._editor_field = None
+        self._editor_options = []
+        self.render_panel()
 
     def _do_save_mapping(self, field_name: str, label: str, old_val: str | None) -> None:
         """保存更新后的映射至 SQLite 数据库"""
@@ -505,12 +588,12 @@ class DeckConfigScreen(Screen):
         safe_register_worker(self, self._save_worker)
 
     async def _async_save_visibility(self, key: str, label: str) -> None:
-        if key == "show_us":
-            self.show_us = not self.show_us
-        elif key == "show_en":
-            self.show_en = not self.show_en
-        elif key == "show_examples":
-            self.show_examples = not self.show_examples
+        field_name = key.removeprefix("visible_")
+        old_fields = set(self.visible_fields)
+        if field_name in self.visible_fields:
+            self.visible_fields.remove(field_name)
+        else:
+            self.visible_fields.add(field_name)
 
         try:
             await asyncio.to_thread(self._save_visibility_db)
@@ -518,12 +601,7 @@ class DeckConfigScreen(Screen):
             self.last_msg = f"已更新【{label}】展示状态。"
             self.last_msg_severity = "success"
         except Exception as exc:
-            if key == "show_us":
-                self.show_us = not self.show_us
-            elif key == "show_en":
-                self.show_en = not self.show_en
-            elif key == "show_examples":
-                self.show_examples = not self.show_examples
+            self.visible_fields = old_fields
             self.last_msg = f"保存展示更新失败: {exc}"
             self.last_msg_severity = "error"
         finally:
@@ -537,9 +615,8 @@ class DeckConfigScreen(Screen):
         with self.app.session_factory() as session:
             repo = AppRepository(session)
             setting = repo.get_settings()
-            setting.show_us = self.show_us
-            setting.show_en = self.show_en
-            setting.show_examples = self.show_examples
+            deck_stem = Path(self.active_deck_name).stem
+            save_visible_fields(setting, deck_stem, self.visible_fields)
             session.commit()
 
     def _cancel_workers(self) -> None:

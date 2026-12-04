@@ -14,6 +14,7 @@ from rich.markup import escape
 
 from termi_word.database.models import Word
 from termi_word.database.repositories import AppRepository
+from termi_word.services.field_visibility_service import VISIBLE_FIELDS, load_visible_fields
 from termi_word.ui import (
     _pad_to_width,
     format_us_display,
@@ -75,6 +76,7 @@ class WordsScreen(Screen):
         self.detail_selected = False
         self.starred_only = False
         self.results: list[WordEntry] = []
+        self.visible_fields_by_deck: dict[str, set[str]] = {}
         self.total_count: int = 0
         self._search_timer = None
         self.is_busy = False
@@ -109,9 +111,10 @@ class WordsScreen(Screen):
 
     async def _async_search(self) -> None:
         try:
-            results, total_count = await asyncio.to_thread(self._query_and_score)
+            results, total_count, visible_fields_by_deck = await asyncio.to_thread(self._query_and_score)
             self.results = results
             self.total_count = total_count
+            self.visible_fields_by_deck = visible_fields_by_deck
             self.selected = min(self.selected, max(0, len(self.results) - 1))
             self.list_offset = min(self.list_offset, self.selected)
         except Exception as exc:
@@ -125,10 +128,11 @@ class WordsScreen(Screen):
             if getattr(self, "is_mounted", True):
                 self.render_words()
 
-    def _query_and_score(self) -> tuple[list[WordEntry], int]:
+    def _query_and_score(self) -> tuple[list[WordEntry], int, dict[str, set[str]]]:
         """纯计算与数据库拉取，可在后台线程运行"""
         with self.app.session_factory() as session:
             repo = AppRepository(session)
+            setting = repo.get_settings()
             words = repo.search_words(
                 query=self.search_query,
                 deck_id=self.deck_id,
@@ -158,7 +162,12 @@ class WordsScreen(Screen):
                     results.append(WordEntry(word=w, search_text=self._search_text(w), status=self._mastery(w)))
             
             total_count = repo.word_count(self.deck_id)
-            return results, total_count
+            visible_fields_by_deck = {
+                entry.word.deck.name: load_visible_fields(setting, entry.word.deck.name)
+                for entry in results
+                if entry.word.deck is not None
+            }
+            return results, total_count, visible_fields_by_deck
 
     def apply_dynamic_layout(self, footer_text: str = "") -> tuple[int, int]:
         setting = getattr(self.app, "settings", None)
@@ -233,7 +242,12 @@ class WordsScreen(Screen):
         for index, entry in enumerate(visible, start=self.list_offset):
             pointer = "> " if index == self.selected else "  "
             word = entry.word
-            meaning = word.zh or word.core or word.en or ""
+            deck_name = word.deck.name if word.deck else ""
+            visible_fields = self.visible_fields_by_deck.get(deck_name, set(VISIBLE_FIELDS))
+            meaning = next(
+                (getattr(word, field) for field in ("zh", "core", "en") if field in visible_fields and getattr(word, field)),
+                "",
+            )
             
             # 自适应宽度裁剪，以单词最大占宽比 16 位为例，如果宽度短，按比例裁剪
             w_w = max(10, min(16, width // 4))
@@ -243,14 +257,15 @@ class WordsScreen(Screen):
             w_esc = escape(word.w)
             status_esc = escape(entry.status)
             deck_tag_esc = escape(deck_tag)
-            c_esc = escape(word.c or '-')
+            c_esc = escape(word.c or "-")
             meaning_esc = escape(meaning)
             
             w_pad = _pad_to_width(w_esc, w_w)
             status_pad = _pad_to_width(status_esc, 4)
             star_markup = "[#F59E0B]*[/]" if word.is_starred else " "
             
-            line_content = f"{pointer}{w_pad} {status_pad}{star_markup}{deck_tag_esc} \\[{c_esc}] {meaning_esc}"
+            category = f" \\[{c_esc}]" if "c" in visible_fields else ""
+            line_content = f"{pointer}{w_pad} {status_pad}{star_markup}{deck_tag_esc}{category} {meaning_esc}"
             if index == self.selected:
                 # 选中行背景高亮，文字高亮橙，底色深灰
                 lines.append(f"[#F59E0B on #1f2937]{line_content}[/]")
@@ -480,18 +495,21 @@ class WordsScreen(Screen):
     def _detail_lines(self, word: Word, width: int) -> list[str]:
         """返回全部详情行，支持自适应宽度折行与纵向滚动。"""
         lines = []
+        deck_name = word.deck.name if word.deck else ""
+        visible_fields = self.visible_fields_by_deck.get(deck_name, set(VISIBLE_FIELDS))
         star_lbl = r" \[已收藏]" if word.is_starred else ""
-        header_text = f"  {escape(word.w)}  {format_us_display(word.us) or '/-/'}{star_lbl}"
+        us_text = (format_us_display(word.us) or "/-/") if "us" in visible_fields else ""
+        header_text = f"  {escape(word.w)}  {us_text}{star_lbl}"
         lines.extend(wrap_display(header_text, width=width, continuation_indent="  "))
-        if word.core:
+        if "core" in visible_fields and word.core:
             lines.extend(wrap_display(f"  [#6B7280]Core:[/] {escape(word.core)}", width=width, continuation_indent="        "))
-        if word.zh:
+        if "zh" in visible_fields and word.zh:
             lines.extend(wrap_display(f"  [#6B7280]CN:[/]   {escape(word.zh)}", width=width, continuation_indent="        "))
-        if word.en:
+        if "en" in visible_fields and word.en:
             lines.extend(wrap_display(f"  [#6B7280]EN:[/]   {escape(word.en)}", width=width, continuation_indent="        "))
-        if word.ex:
+        if "ex" in visible_fields and word.ex:
             lines.extend(wrap_display(f"  [#6B7280]Ex:[/]   {escape(word.ex)}", width=width, continuation_indent="        "))
-        if word.exz:
+        if "exz" in visible_fields and word.exz:
             lines.extend(wrap_display(f"        {escape(word.exz)}", width=width, continuation_indent="        "))
         return lines
 

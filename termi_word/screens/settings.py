@@ -44,6 +44,7 @@ class SettingsScreen(Screen):
     PLAN_FIELDS = {"daily_new_target", "review_soft_limit", "daily_spelling_target"}
 
     fields = [
+        ("deck_config", "词书与映射管理", "navigate"),
         ("daily_new_target", "每轮新词", "int"),
         ("review_soft_limit", "每轮复习", "int"),
         ("daily_spelling_target", "每日拼写", "int"),
@@ -58,13 +59,12 @@ class SettingsScreen(Screen):
         ("panel_max_width", "最大宽度", "int"),
         ("panel_min_height", "最小高度", "int"),
         ("panel_max_height", "最大高度", "int"),
-        ("deck_config", "词书与映射管理", "navigate"),
     ]
     sections = {
-        0: "学习计划",
-        3: "快捷键",
-        10: "时间与界面",
-        14: "词书管理",
+        1: "词书管理",
+        2: "学习计划",
+        5: "快捷键",
+        12: "时间与界面",
     }
 
     # 快捷键友好名称映射

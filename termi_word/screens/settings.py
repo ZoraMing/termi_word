@@ -9,6 +9,7 @@ from textual.events import Key
 from textual.screen import Screen
 from textual.widgets import Input, Static
 
+from termi_word import __version__
 from termi_word.config import (
     DEFAULT_PANEL_MIN_HEIGHT,
     DEFAULT_PANEL_MAX_HEIGHT,
@@ -17,12 +18,20 @@ from termi_word.config import (
     PANEL_MAX_WIDTH_RANGE,
 )
 from termi_word.database.repositories import AppRepository
+from termi_word.runtime_paths import RUNTIME_PATHS, _get_real_exe_path
 from termi_word.services.home_shortcut_service import (
     HOME_ACTIONS,
     normalize_shortcut,
     validate_home_shortcuts,
 )
 from termi_word.services.time_service import TimeSettingsService, format_offset, parse_offset
+from termi_word.services.update_service import (
+    UpdateInfo,
+    check_for_update,
+    download_and_extract,
+    is_packaged,
+    launch_update,
+)
 from termi_word.ui import (
     field_row,
     is_footer_visible,
@@ -59,12 +68,14 @@ class SettingsScreen(Screen):
         ("panel_max_width", "最大宽度", "int"),
         ("panel_min_height", "最小高度", "int"),
         ("panel_max_height", "最大高度", "int"),
+        ("check_update", "检查更新", "action"),
     ]
     sections = {
         1: "词书管理",
         2: "学习计划",
         5: "快捷键",
         12: "时间与界面",
+        15: "版本与更新",
     }
 
     # 快捷键友好名称映射
@@ -89,6 +100,10 @@ class SettingsScreen(Screen):
         self._settings_scroll_offset = 0
         self.is_busy = False
         self._save_worker = None
+        self._update_state = "idle"
+        self._pending_update: UpdateInfo | None = None
+        self._update_worker = None
+        self._last_update_percent = -1
 
     def compose(self) -> ComposeResult:
         with Static(classes="frame-container"):
@@ -116,7 +131,7 @@ class SettingsScreen(Screen):
 
             self.values = {}
             for key, _, kind in self.fields:
-                if kind == "navigate":
+                if kind in {"navigate", "action"}:
                     self.values[key] = ">>"
                     continue
                 val = getattr(setting, key)
@@ -240,6 +255,14 @@ class SettingsScreen(Screen):
             event.stop()
             return
 
+        if self._update_state == "available":
+            event.stop()
+            if key == "y":
+                self._start_update_download()
+            elif key in ("escape", "n"):
+                self._cancel_update()
+            return
+
         if self.editing:
             if key == "escape":
                 event.stop()
@@ -288,6 +311,10 @@ class SettingsScreen(Screen):
             if key == "deck_config":
                 from termi_word.screens.deck_config import DeckConfigScreen
                 self.app.push_screen(DeckConfigScreen())
+            return
+        if kind == "action":
+            if key == "check_update":
+                self._start_update_check()
             return
         if kind == "bool":
             self.values[key] = not bool(self.values[key])
@@ -374,6 +401,109 @@ class SettingsScreen(Screen):
             self.last_msg_severity = "error"
             self.render_settings()
 
+    def _start_update_check(self) -> None:
+        """向 GitHub 查询最新版本。"""
+        if not is_packaged():
+            self.last_msg = "源码运行模式不支持应用内更新"
+            self.last_msg_severity = "error"
+            self.render_settings()
+            return
+        self._update_state = "checking"
+        self.is_busy = True
+        self.last_msg = "正在检查更新..."
+        self.last_msg_severity = "info"
+        self.render_settings()
+        self._update_worker = self.run_worker(self._async_check_update(), exclusive=True)
+
+    async def _async_check_update(self) -> None:
+        try:
+            info = await asyncio.to_thread(check_for_update)
+            if info is None:
+                self._update_state = "idle"
+                self.last_msg = f"已是最新版本 v{__version__}"
+                self.last_msg_severity = "success"
+            else:
+                self._pending_update = info
+                self._update_state = "available"
+                self.last_msg = f"发现新版本 v{info.version}，按 y 更新，Esc 取消"
+                self.last_msg_severity = "info"
+        except Exception as exc:
+            self._update_state = "idle"
+            self.last_msg = f"检查更新失败：{exc}"
+            self.last_msg_severity = "error"
+        finally:
+            self.is_busy = False
+            self._update_worker = None
+            if getattr(self, "is_mounted", True):
+                self.render_settings()
+
+    def _cancel_update(self) -> None:
+        self._update_state = "idle"
+        self._pending_update = None
+        self.last_msg = "已取消更新。"
+        self.last_msg_severity = "info"
+        self.render_settings()
+
+    def _start_update_download(self) -> None:
+        info = self._pending_update
+        if info is None:
+            self._update_state = "idle"
+            self.render_settings()
+            return
+        self._update_state = "downloading"
+        self._last_update_percent = -1
+        self.is_busy = True
+        self.last_msg = f"正在下载 v{info.version}..."
+        self.last_msg_severity = "info"
+        self.render_settings()
+        self._update_worker = self.run_worker(
+            self._async_install_update(info), exclusive=True
+        )
+
+    def _report_download_progress(self, downloaded: int, total: int) -> None:
+        """下载线程回调：按百分比节流后投递到 UI 线程。"""
+        percent = downloaded * 100 // total if total else -1
+        if percent == self._last_update_percent:
+            return
+        self._last_update_percent = percent
+        try:
+            self.app.call_from_thread(self._show_download_progress, downloaded, total)
+        except Exception:
+            pass
+
+    def _show_download_progress(self, downloaded: int, total: int) -> None:
+        if self._update_state != "downloading":
+            return
+        if total:
+            self.last_msg = f"正在下载更新... {downloaded * 100 // total}%"
+        else:
+            self.last_msg = f"正在下载更新... {downloaded // (1024 * 1024)} MB"
+        self.render_settings()
+
+    async def _async_install_update(self, info: UpdateInfo) -> None:
+        try:
+            new_dir = await asyncio.to_thread(
+                download_and_extract, info, self._report_download_progress
+            )
+            self.last_msg = "下载完成，正在重启并应用更新..."
+            self.last_msg_severity = "success"
+            self.render_settings()
+            await asyncio.to_thread(
+                launch_update, new_dir, RUNTIME_PATHS.app_root, _get_real_exe_path()
+            )
+            self.app.request_exit()
+            return
+        except Exception as exc:
+            self._update_state = "idle"
+            self._pending_update = None
+            self.last_msg = f"更新失败：{exc}"
+            self.last_msg_severity = "error"
+        finally:
+            self.is_busy = False
+            self._update_worker = None
+            if getattr(self, "is_mounted", True):
+                self.render_settings()
+
     def _close_editor(self) -> None:
         """隐藏输入控件，并将 content-area 恢复成 8 行。"""
         self.editing = False
@@ -442,7 +572,7 @@ class SettingsScreen(Screen):
             repo = AppRepository(session)
             setting = repo.get_settings()
             for key, _, kind in self.fields:
-                if kind == "navigate":
+                if kind in {"navigate", "action"}:
                     continue
                 val = self.values[key]
                 if kind == "bool":
@@ -469,3 +599,6 @@ class SettingsScreen(Screen):
         if self._save_worker is not None:
             self._save_worker.cancel()
             self._save_worker = None
+        if self._update_worker is not None:
+            self._update_worker.cancel()
+            self._update_worker = None

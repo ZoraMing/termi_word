@@ -138,7 +138,9 @@ echo "alias tw='$PWD/termi-word'" >> ~/.bashrc && source ~/.bashrc
 <details>
 <summary>学习记录存在哪里？如何备份或升级版本？</summary>
 
-所有记录、设置与词书都在程序目录的 `termi_data` 文件夹中（`termi_word.sqlite3` 为进度和设置，`imports` 为词书）。备份、换电脑或升级新版本时，直接将旧目录的 `termi_data` 整体复制覆盖到新目录即可，进度不会丢失。
+所有记录、设置与词书都在程序目录的 `termi_data` 文件夹中（`termi_word.sqlite3` 为进度和设置，`imports` 为词书）。
+
+升级版本：在发布版程序中打开“设置 → 检查更新”，发现新版本后按 `y`，程序会自动下载、替换文件并重启，`termi_data` 会完整保留。也可以手动下载新版压缩包解压，再把旧目录的 `termi_data` 复制覆盖到新目录。备份或换电脑时，直接复制 `termi_data` 即可。
 
 </details>
 
